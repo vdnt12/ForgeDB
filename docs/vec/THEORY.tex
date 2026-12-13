@@ -1,0 +1,442 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=25mm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  pdftitle={ForgeDB VEC-1 Theory Notes},
+  pdfauthor={Vedant (vdnt12)}
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  showstringspaces=false
+}
+
+\setlist[itemize]{nosep,leftmargin=1.5em}
+\setlist[enumerate]{nosep,leftmargin=1.7em}
+
+\title{\textbf{ForgeDB VEC-1: Theory and Foundations of Flat Vector Search}}
+\author{Vedant (vdnt12)\\Q-FIS Core CS}
+\date{11 December 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Purpose and Scope}
+
+This document records the mathematical and systems concepts required to understand the VEC-1 task in Q-FIS ForgeDB: implementing an exact, flat nearest-neighbour vector index.
+
+A document is divided into chunks. An embedding model converts each chunk into a numerical vector. The vector-search component does not generate embeddings; it receives already-generated vectors, stores them, and compares a query vector with stored vectors.
+
+The VEC-1 issue describes 384-dimensional embeddings for the ML wing's model. The implementation itself must support the dimension supplied when the index is created; it must not hard-code 384.
+
+\subsection{What VEC-1 includes}
+\begin{itemize}
+  \item A concrete implementation of the existing \texttt{VectorIndex} interface.
+  \item Sequential insertion of normalised vectors into one flat array.
+  \item Exact brute-force cosine-similarity search.
+  \item Optional row filtering and Top-$K$ result selection.
+  \item Deterministic result ordering using ForgeDB's shared \texttt{better()} rule.
+\end{itemize}
+
+VEC-1 establishes correctness. Later work items cover further performance improvements, including cache-oriented changes, SIMD and parallel search. In particular, the VEC-5 issue describes splitting sufficiently large searches across an executor's threads.
+
+\section{Embeddings and Semantic Search}
+
+\subsection{Document chunks and embeddings}
+
+A document chunk is a section of a source document. An embedding model maps the chunk to a fixed-length numerical vector:
+\[
+  V = [v_1,v_2,\ldots,v_D],
+\]
+where $D$ is the embedding dimension. For the model mentioned by VEC-1, $D=384$.
+
+The components of a learned embedding should not normally be interpreted independently as direct labels such as ``revenue'' or ``weather''. Meaning is represented by the combined position and direction of the vector in the model's learned space.
+
+An embedding model is responsible for converting text into vectors. ForgeDB's VEC component is responsible for storing and searching those vectors. A query follows the same division: the application obtains a query embedding, then passes that vector to ForgeDB.
+
+\subsection{Why vector search can find results with different wording}
+
+Keyword search relies on lexical matches. Vector search compares the geometry of embeddings. If an embedding model has learned to place related meanings in similar directions, a query such as ``Did the business earn more?'' may retrieve a chunk such as ``The company reported higher annual earnings'' even when the exact query words are absent.
+
+This is a property of the embedding model and its training, not a universal guarantee of cosine similarity. Cosine similarity measures a geometric relationship; the model makes that relationship useful for semantic retrieval.
+
+\section{Vector Mathematics}
+
+\subsection{Vector and dimension}
+
+A vector is an ordered list of numerical components. For example,
+\[
+  A=[3,4]
+\]
+is a two-dimensional vector. ForgeDB's index accepts vectors of a configured dimension $D$.
+
+\subsection{Euclidean magnitude}
+
+The Euclidean (L2) magnitude of a vector $A$ is
+\[
+  \|A\|_2 = \sqrt{\sum_{i=1}^{D} a_i^2}.
+\]
+For $A=[3,4]$,
+\[
+  \|A\|_2=\sqrt{3^2+4^2}=5.
+\]
+Magnitude measures vector length. It is needed by the cosine-similarity formula and by normalisation.
+
+\subsection{Dot product}
+
+For vectors $A$ and $B$ of equal dimension,
+\[
+  A\cdot B = \sum_{i=1}^{D}a_i b_i.
+\]
+For $A=[1,2]$ and $B=[3,4]$,
+\[
+  A\cdot B=(1)(3)+(2)(4)=11.
+\]
+The dot product returns one scalar. Geometrically,
+\[
+  A\cdot B=\|A\|_2\,\|B\|_2\cos\theta,
+\]
+where $\theta$ is the angle between the vectors.
+
+\subsection{Cosine similarity}
+
+Cosine similarity compares vector directions:
+\[
+  \operatorname{cosine}(A,B)=
+  \frac{A\cdot B}{\|A\|_2\,\|B\|_2}.
+\]
+For non-zero vectors its mathematical range is $[-1,1]$.
+\begin{center}
+\begin{tabular}{cl}
+\toprule
+Score & Geometric interpretation\\
+\midrule
+$+1$ & Same direction\\
+$0$ & Perpendicular directions\\
+$-1$ & Opposite directions\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Cosine similarity is insensitive to positive changes in vector length. For example, $[1,2]$ and $[2,4]$ point in the same direction and have cosine similarity 1, even though their magnitudes differ.
+
+A zero vector has magnitude zero and no defined direction. Cosine similarity involving a zero vector is therefore undefined. VEC-1 requires all-zero inserted vectors and all-zero queries to be rejected.
+
+\section{L2 Normalisation}
+
+\subsection{Definition}
+
+For a non-zero vector $V$, its unit-normalised form is
+\[
+  \widehat{V}=\frac{V}{\|V\|_2}.
+\]
+The normalised vector has unit magnitude:
+\[
+  \|\widehat{V}\|_2=1.
+\]
+For $V=[3,4]$, the magnitude is 5 and
+\[
+  \widehat{V}=[0.6,0.8].
+\]
+
+\subsection{Cosine similarity becomes a dot product}
+
+If both vectors are normalised,
+\begin{align*}
+  \operatorname{cosine}(A,B)
+    &=\frac{\widehat{A}\cdot\widehat{B}}
+            {\|\widehat{A}\|_2\,\|\widehat{B}\|_2}\\
+    &=\frac{\widehat{A}\cdot\widehat{B}}{1\cdot1}\\
+    &=\widehat{A}\cdot\widehat{B}.
+\end{align*}
+
+This identity is the main computational simplification used by VEC-1.
+
+\subsection{When normalisation happens}
+
+\begin{itemize}
+  \item During insertion, validate and normalise each stored embedding once, then retain its normalised values.
+  \item During search, validate and normalise the query once.
+  \item During the scan, calculate only dot products; do not recompute each stored vector's magnitude.
+\end{itemize}
+
+The order matters: a vector must be checked for the zero-vector case before division by its magnitude.
+
+\section{Exact Flat Nearest-Neighbour Search}
+
+\subsection{Meaning of flat and brute force}
+
+A flat index stores vectors directly and checks every eligible stored row for each query. It does not use a tree, graph or approximate candidate-generation index to skip rows. Consequently, it returns the exact Top-$K$ under the selected similarity calculation, subject to floating-point arithmetic.
+
+Let:
+\begin{itemize}
+  \item $N$ be the number of stored rows,
+  \item $D$ be the number of dimensions per vector,
+  \item $K$ be the requested result count,
+  \item $E$ be the number of rows accepted by the optional filter.
+\end{itemize}
+
+For each eligible row $r$, the score is
+\[
+  s_r=\widehat{Q}\cdot\widehat{V_r}.
+\]
+The result contains up to $K$ eligible rows with the highest scores.
+
+\subsection{Conceptual search procedure}
+
+\begin{enumerate}
+  \item Validate the query dimension and reject a zero query.
+  \item Normalise the query.
+  \item Visit rows in the index.
+  \item If a supplied row filter rejects a row, skip its dot-product calculation.
+  \item Locate the row's contiguous values and calculate its dot product with the query.
+  \item Maintain only the best $K$ candidates.
+  \item Sort the selected candidates using the repository's \texttt{better()} ordering.
+\end{enumerate}
+
+The scan examines every row for filter evaluation. Only accepted rows need a similarity calculation.
+
+\section{Top-$K$ Selection}
+
+\subsection{Why not sort every score?}
+
+Sorting all $N$ scored rows costs $O(N\log N)$ comparisons, even if the caller asks for a small number $K$ of results.
+
+VEC-1 permits two alternatives:
+\begin{itemize}
+  \item \texttt{std::partial\_sort}: places the best $K$ elements in sorted order at the start of a range.
+  \item \texttt{std::priority\_queue}: maintains a bounded heap of the best $K$ candidates while scanning.
+\end{itemize}
+
+\subsection{Bounded heap}
+
+The implementation uses a priority queue limited to at most $K$ candidates.
+\begin{enumerate}
+  \item While the heap has fewer than $K$ candidates, insert the next eligible candidate.
+  \item Once full, compare the incoming candidate with the worst currently selected candidate.
+  \item Replace the worst candidate only if the incoming candidate is better.
+  \item Continue until all stored rows have been examined.
+  \item Extract the heap and sort the extracted results into final output order.
+\end{enumerate}
+
+The heap is deliberately arranged so that its top is the worst selected candidate. This makes it possible to test a new candidate against the current selection boundary in constant time to inspect the top, followed by $O(\log K)$ heap modification when a replacement is needed.
+
+\subsection{Comparator direction}
+
+ForgeDB's shared \texttt{better(a,b)} predicate means that $a$ belongs before $b$ in the final results. It returns true when $a$ has a higher score, or when equal scores have a smaller row ID. Passing this ordering predicate as the priority-queue comparator makes the element that is last under the desired ordering appear at the top. Therefore, the top is the worst retained candidate. The final extracted vector is sorted with \texttt{better()} to produce the required best-first order.
+
+\subsection{Deterministic tie-breaking}
+
+ForgeDB requires:
+\begin{enumerate}
+  \item Higher similarity score first.
+  \item For equal scores, smaller row ID first.
+\end{enumerate}
+
+This makes result ordering deterministic and consistent across components. The same comparator must be used both when deciding whether a candidate replaces the heap top and when sorting the final result.
+
+\section{Memory Layout and Cache Locality}
+
+\subsection{Flat contiguous storage}
+
+VEC-1 requires one \texttt{std::vector<float>} containing all embeddings row after row. If each row has dimension $D$, row $r$ begins at
+\[
+  \operatorname{offset}(r)=rD.
+\]
+The component $i$ of row $r$ is at
+\[
+  \operatorname{index}(r,i)=rD+i.
+\]
+
+For $D=4$, three rows are stored as
+\[
+  [v_{0,0},v_{0,1},v_{0,2},v_{0,3},
+    v_{1,0},\ldots,v_{2,3}].
+\]
+
+A nested \texttt{std::vector<std::vector<float>>} would store each inner vector in its own allocation. Although each inner vector is contiguous, the row buffers are not guaranteed to be adjacent. A flat array gives one contiguous sequence and avoids per-row allocation and pointer indirection during a sequential scan.
+
+\subsection{Cache locality}
+
+Processors transfer memory in cache-line-sized blocks. Sequential access to adjacent values can make good use of spatial locality and hardware prefetching. The query vector is reused for every row, giving it temporal reuse. A contiguous layout is therefore a sensible foundation for the repeated dot-product scan.
+
+This layout does not guarantee that the entire data set fits in cache or guarantee a particular speed-up. Performance depends on the processor, data size, compiler and workload. Benchmarks are required to quantify improvements.
+
+\subsection{Raw embedding storage}
+
+If each embedding contains $D$ 32-bit floats and there are $N$ rows, the raw embedding storage is
+\[
+  N\times D\times 4\text{ bytes}.
+\]
+For $N=1{,}000{,}000$ and $D=384$, this is 1,536,000,000 bytes (1.536 decimal GB, approximately 1.43 GiB), excluding vector capacity overhead and all other database data.
+
+\section{Numerical Precision}
+
+\subsection{Float and double}
+
+A typical C++ \texttt{float} occupies 4 bytes and provides about 7 decimal digits of precision. A typical \texttt{double} occupies 8 bytes and provides about 15--16 decimal digits. Exact representation depends on the implementation, but these are the formats used by the target environment.
+
+VEC-1 requires the vector length to be calculated in \texttt{double}, then the normalised values to be stored as \texttt{float}. For each input float $x_i$, convert to double before multiplication:
+\[
+  S=\sum_{i=1}^{D}\operatorname{double}(x_i)^2,
+  \qquad \|V\|_2=\sqrt{S}.
+\]
+Converting after a float multiplication would preserve the rounding that already occurred in float.
+
+\subsection{Dot-product accumulation}
+
+The implementation also accumulates the query-to-row dot product in \texttt{double}, then converts the score to the \texttt{float} field required by \texttt{ScoredRow}. This is an implementation choice intended to reduce accumulation error; the VEC-1 issue explicitly mandates double precision for magnitude calculation.
+
+\subsection{Floating-point range and clamping}
+
+The mathematical cosine score is in $[-1,1]$. Rounding in the normalised float values and dot-product arithmetic may produce a tiny overshoot. The implementation clamps the accumulated score to this mathematical interval before converting it to float. This is a numerical guard, not a replacement for correct normalisation.
+
+\subsection{Non-finite values}
+
+The current implementation additionally rejects NaN and positive or negative infinity using \texttt{std::isfinite}. This is a defensive extension beyond the explicit VEC-1 text. It prevents non-finite scores from reaching ordering operations, whose comparison predicates require a consistent ordering. This additional input policy should be confirmed with the component lead and tested explicitly before PR approval.
+
+\section{Input Validation and Edge Cases}
+
+The public contract and VEC-1 issue require the following behaviour:
+\begin{center}
+\begin{tabular}{p{0.48\linewidth}p{0.42\linewidth}}
+\toprule
+Condition & Required behaviour\\
+\midrule
+Index dimension is zero & Throw \texttt{std::invalid\_argument}.\\
+Insertion row is not equal to current size & Throw; leave index unchanged.\\
+Insertion vector dimension differs from index dimension & Throw; leave index unchanged.\\
+Insertion vector is all zero & Throw; leave index unchanged.\\
+Query dimension differs from index dimension & Throw \texttt{std::invalid\_argument}.\\
+Query is all zero & Throw \texttt{std::invalid\_argument}.\\
+$K=0$ with a valid query & Return an empty result.\\
+$K$ exceeds eligible row count & Return all eligible rows.\\
+No rows are stored & Return an empty result for a valid query.\\
+Filter is empty & Accept every row.\\
+Filter rejects a row & Do not score or return that row.\\
+Equal scores & Smaller row ID first.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The implementation validates and normalises the query before the $K=0$ early return. Consequently, an invalid query still throws when $K=0$. The current contract tests cover $K=0$ with a valid query, not this combined invalid-query case; confirm the intended precedence with the lead.
+
+The current implementation also rejects non-finite input values. That behaviour is additional to the explicitly listed contract cases and should be treated as a design decision requiring review.
+
+\section{Complexity}
+
+Let $N$ be the number of stored rows, $D$ the dimension, $K$ the requested number of results, and $E$ the number of rows accepted by the filter. Let $R=\min(K,E)$ be the maximum number of retained results.
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Operation & Complexity\\
+\midrule
+Dimension accessor & $O(1)$\\
+Size accessor & $O(1)$\\
+Normalise one vector & $O(D)$\\
+Insert one vector & $O(D)$ amortised, plus possible allocation\\
+Scan and filter checks & $O(N)$\\
+Similarity calculations & $O(ED)$\\
+Heap maintenance & $O(E\log(R+1))$ as a safe bound\\
+Final result sort & $O(R\log R)$\\
+Persistent vector storage & $O(ND)$\\
+Additional search storage & $O(D+R)$, up to constant-factor result storage\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+For the usual case where most rows are eligible and $1\leq K\ll N$, the issue describes the search as
+\[
+  O(ND+N\log K)
+\]
+with a bounded heap. The final sort of at most $K$ selected results adds $O(K\log K)$. The dot-product scan is typically the dominant work when $D$ is large.
+
+\section{C++ Interface Concepts Used by VEC-1}
+
+\begin{itemize}
+  \item \texttt{std::vector<float>} owns a dynamically sized, contiguous sequence of floats.
+  \item \texttt{std::span<const float>} is a non-owning read-only view of contiguous input values. The index must copy normalised values into its own storage during insertion; it must not retain a span to caller-owned temporary memory.
+  \item \texttt{VectorIndex} is an abstract interface with pure virtual operations. The concrete flat index implements those operations.
+  \item \texttt{std::unique\_ptr<VectorIndex>} expresses exclusive ownership of the factory-created object and automatically destroys it.
+  \item \texttt{RowFilter} is a callable predicate receiving a row and returning whether it is eligible.
+  \item \texttt{ScoredRow} contains a row ID and a float score.
+  \item \texttt{better()} is the shared ordering rule and must not be redefined inconsistently in the VEC component.
+  \item \texttt{Executor*} is provided for future task scheduling. VEC-5 specifies the parallel-search behaviour.
+\end{itemize}
+
+\section{Contract Test Coverage}
+
+The repository's VEC-1 test file contains nine test cases:
+\begin{enumerate}
+  \item \texttt{DimensionMustBeAtLeastOne}
+  \item \texttt{BadAddsChangeNothing}
+  \item \texttt{FindsTheNearestByCosine}
+  \item \texttt{NegativeSimilaritiesComeLast}
+  \item \texttt{KLimitsTheResults}
+  \item \texttt{EqualScoresAreOrderedByRow}
+  \item \texttt{TheFilterDecidesWhichRowsMayAppear}
+  \item \texttt{BadQueriesThrow}
+  \item \texttt{MatchesABruteForceReferenceOnRandomData}
+\end{enumerate}
+
+The random-reference test uses 3,000 rows, 64 dimensions, 20 queries and $K=10$. It compares result row IDs and scores against a double-precision brute-force calculation. The test uses a fixed random seed for reproducibility.
+
+The command used in the contributor's Ubuntu environment was:
+\begin{lstlisting}
+ctest --preset debug -R 'contract.vec.FlatIndex' --output-on-failure
+\end{lstlisting}
+
+\section{Limitations and Later Work}
+
+\begin{itemize}
+  \item The current VEC-1 implementation is a single-threaded exact scan. Although the factory accepts an optional executor and the current source retains its pointer, the search implementation does not use it. The VEC-5 issue specifies parallel execution for an index with a pool and more than 20,000 rows, using \texttt{parallel\_for} and per-piece Top-$K$ results. Do not describe VEC-5 as implemented by VEC-1.
+  \item VEC-3 covers cache-friendly optimisation.
+  \item VEC-4 covers SIMD/AVX2 dot-product work.
+  \item VEC-5 covers parallel search across executor threads.
+  \item Approximate indexes such as IVF and HNSW are separate later work, not part of this exact flat-index implementation.
+\end{itemize}
+
+\section{Glossary}
+\begin{description}[style=nextline]
+  \item[Embedding] A learned numerical representation of a chunk or query.
+  \item[Dimension] Number of float components in one embedding.
+  \item[Row] Dense integer identifier for a stored chunk inside ForgeDB.
+  \item[Cosine similarity] Cosine of the angle between two non-zero vectors.
+  \item[Normalisation] Dividing a vector by its L2 magnitude to produce a unit vector.
+  \item[Brute-force search] Comparing the query with every stored row.
+  \item[Top-$K$] The best $K$ candidates under the required ordering.
+  \item[Spatial locality] A tendency to access memory locations near one another.
+  \item[Temporal locality] A tendency to reuse recently accessed data.
+  \item[SIMD] Single Instruction, Multiple Data; a CPU technique for processing several values with one instruction.
+\end{description}
+
+\section{Repository References}
+\begin{itemize}
+  \item VEC-1 issue: \url{https://github.com/Q-FIS/ForgeDB/issues/85}
+  \item VEC-1 task notes: \url{https://github.com/Q-FIS/ForgeDB/blob/main/issues/VEC-1.md}
+  \item Vector index interface: \url{https://github.com/Q-FIS/ForgeDB/blob/main/include/forge/vector_index.hpp}
+  \item Shared types and ordering: \url{https://github.com/Q-FIS/ForgeDB/blob/main/include/forge/types.hpp}
+  \item Executor interface: \url{https://github.com/Q-FIS/ForgeDB/blob/main/include/forge/executor.hpp}
+  \item VEC-1 contract tests: \url{https://github.com/Q-FIS/ForgeDB/blob/main/tests/contract/vec/flat_index_test.cpp}
+  \item VEC-5 parallel-search issue: \url{https://github.com/Q-FIS/ForgeDB/blob/main/issues/VEC-5.md}
+\end{itemize}
+
+\end{document}
