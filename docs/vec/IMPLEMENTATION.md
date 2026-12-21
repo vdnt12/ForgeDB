@@ -300,3 +300,145 @@ The contributor was on branch `vec-1-flat-index`. The intended code changes were
 - [Executor interface](https://github.com/Q-FIS/ForgeDB/blob/main/include/forge/executor.hpp)
 - [VEC-1 contract tests](https://github.com/Q-FIS/ForgeDB/blob/main/tests/contract/vec/flat_index_test.cpp)
 - [VEC-5 — Search on all cores](https://github.com/Q-FIS/ForgeDB/blob/main/issues/VEC-5.md)
+
+
+---
+
+## 14. VEC-3 — Cache-Friendly Batched Search
+
+**Issue:** [#87 — Cache-friendly search](https://github.com/Q-FIS/ForgeDB/issues/87)
+
+**Files:** `vector_index.hpp`, `flat_index.cpp`, `flat_index_test.cpp`,
+`fakes.hpp`, and `bench/flat_index.cpp`.
+
+### Objective and API
+
+VEC-3 adds `search_batch()` to process up to eight queries during one
+traversal of the stored index. Input is flattened in query-major order:
+each query occupies exactly `dim()` consecutive floats. The output
+contains one independent Top-K result list per query, in input order.
+
+The implementation validates and normalises every query, transposes each
+group of up to eight queries into dimension-major layout, and maintains
+an independent score accumulator and Top-K heap for each active query.
+
+### Cache-friendly scan
+
+For each stored row and dimension, the implementation loads the stored
+component once and reuses it across the active query lanes. The transposed
+query element for dimension `d` and lane `j` is at `d * 8 + j`.
+
+Each query retains the existing exact cosine-search behaviour:
+double-precision score accumulation, FP32 storage, score clamping,
+`better()` ordering, and independent Top-K results.
+
+Partial batches are supported. Ten queries are processed as batches of
+eight and two. When a filter is supplied, eligibility masks are evaluated
+in query-major order to preserve callback invocation order. These masks
+add temporary memory proportional to the number of rows and active lanes.
+
+### Complexity
+
+For `N` rows, dimension `D`, `Q` queries and batch width `B = 8`, the
+number of index traversals is `ceil(Q / B)`. Stored-vector traversal work
+is approximately:
+
+\[
+O(\lceil Q/B\rceil ND).
+\]
+
+The total dot-product arithmetic remains `O(QND)`. Filtering adds
+`O(BN)` temporary mask storage when a filter is supplied.
+
+### Contract tests
+
+Three tests were added:
+- `BatchMatchesRepeatedSearchesAndHandlesPartialBatch`
+- `BatchValidatesInputAndQueries`
+- `BatchFilterCallsFollowQueryOrder`
+
+All 12 VEC contract tests passed.
+
+### Benchmark methodology and results
+
+Release benchmark parameters: 384 dimensions, Top-K 10, 200 individual
+searches, 200 batch calls of eight queries each, five warm-ups per path,
+and dataset sizes of 10K, 100K and 1M rows.
+
+The first 200 batch queries were checked against individual-search
+results. Row IDs were compared and score differences had to be within
+`1e-6`.
+
+Batch median per query is the median batch-call latency divided by eight.
+It is a normalised throughput measurement, not an independently measured
+latency for every query in the batch.
+
+Two Release runs on Ubuntu AArch64 OrbStack with GCC 15.2.0:
+
+| Dataset | Individual median (ms) | Batch median/query (ms) | Speed-up |
+|---:|---:|---:|---:|
+| 10K | 1.591 / 1.496 | 0.535 / 0.526 | 2.976x / 2.841x |
+| 100K | 15.927 / 14.875 | 5.315 / 5.302 | 2.997x / 2.805x |
+| 1M | 160.794 / 154.423 | 52.974 / 53.032 | 3.035x / 2.912x |
+
+The measured median improvement was approximately 2.8x–3.1x.
+
+The individual checksum covers 200 queries and the batch checksum covers
+1,600 queries; their totals are not directly comparable. Effective
+bandwidth is an estimate based on index bytes per scan and batch-call
+latency, not a hardware DRAM bandwidth measurement.
+
+### Compiler and performance-counter findings
+
+GCC's standard `-O3` build already auto-vectorised the original
+dot-product loop using 8-byte vectors. A separate `-march=native`
+comparison did not demonstrate a performance improvement, so this flag
+was not retained.
+
+
+
+A scalar-versus-vectorised Release comparison was performed.
+
+| Dataset | Vectorised median | Scalar median | Speed-up |
+|---:|---:|---:|---:|
+| 10K | 1.547 ms | 2.722 ms | 1.76x |
+| 100K | 15.824 ms | 27.104 ms | 1.71x |
+| 1M | 160.935 ms | 271.008 ms | 1.68x |
+
+The standard build used `-O3 -DNDEBUG`. The scalar build additionally
+used `-fno-tree-vectorize -fno-tree-slp-vectorize`. GCC reported the
+individual-search dot-product loop as vectorised using 8-byte vectors;
+the scalar report contained no vectorised loops.
+
+The scalar flags disabled vectorisation across the Release target,
+not only the dot-product loop. This measures the overall effect of
+disabling compiler vectorisation rather than isolating one loop.
+
+Individual-search median latency was approximately 41–43% lower with
+vectorisation enabled. Batch median-per-query timings were nearly
+unchanged. The measured SIMD benefit is primarily in individual
+`search()`, not a demonstrated improvement to the batch loop.
+
+Hardware cache-miss, cache-reference, instruction and cycle events were
+unsupported in the contributor's OrbStack environment. Software
+task-clock, context-switch, CPU-migration and page-fault counters were
+available; they do not replace hardware cache measurements.
+
+### Validation
+
+Contributor-reported results on 20 December 2026:
+- Debug build passed.
+- VEC contract tests: 12/12 passed.
+- Full Debug CTest suite: 14 passed, 34 skipped, 0 failed, out of 48.
+- Full Release build passed.
+- `git diff --check` reported no errors.
+
+The 34 skipped tests did not execute.
+
+### Remaining review items
+
+1. Review the new public API and its compatibility with other implementations.
+2. Review temporary filter-mask memory overhead.
+3. Complete the scalar-versus-vectorised benchmark comparison.
+4. Record the hardware-counter limitation in the issue or PR.
+5. Obtain component-lead review before committing.

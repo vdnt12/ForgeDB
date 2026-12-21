@@ -414,6 +414,137 @@ ctest --preset debug -R 'contract.vec.FlatIndex' --output-on-failure
   \item Approximate indexes such as IVF and HNSW are separate later work, not part of this exact flat-index implementation.
 \end{itemize}
 
+
+\section{VEC-3: Cache-Friendly Batched Search}
+
+\subsection{Motivation}
+
+An individual VEC-1 search traverses the stored index for one query.
+Repeating it for several queries revisits the same stored-vector data.
+VEC-3 processes up to eight queries during one traversal, reusing each
+loaded stored component across multiple query calculations.
+
+\subsection{Batch layout}
+
+For dimension $D$ and query count $Q$, the input is flattened in
+query-major order. Query $q$, dimension $d$ is at index
+
+\[
+    qD+d.
+\]
+
+The implementation transposes each group of at most eight queries into
+dimension-major layout. For batch width $B=8$, dimension $d$ and lane $j$
+are stored at
+
+\[
+    T[dB+j].
+\]
+
+This groups the same dimension from multiple queries together.
+
+\subsection{Stored-vector reuse}
+
+Let $x_{r,d}$ be dimension $d$ of stored row $r$, and let
+$\widehat{q_j}$ be normalised query $j$. The loaded stored component is
+reused across active queries:
+
+\[
+    s_j \leftarrow s_j+x_{r,d}\widehat{q_j}_d.
+\]
+
+After all dimensions, each score is the dot product of normalised
+vectors and therefore their cosine similarity. Each query maintains
+its own score accumulator and Top-$K$ heap.
+
+The arithmetic still scales with the number of query-row pairs.
+The optimisation reduces repeated traversal of stored-vector data.
+
+\subsection{Complexity and temporary storage}
+
+For $N$ rows, dimension $D$, query count $Q$ and batch width $B=8$,
+the number of complete index traversals is
+
+\[
+    \left\lceil Q/B \right\rceil.
+\]
+
+Stored-vector traversal work is approximately
+
+\[
+    O\left(\left\lceil Q/B\right\rceil ND\right),
+\]
+
+while dot-product arithmetic remains $O(QND)$ for a full unfiltered scan.
+When filtering is enabled, row-eligibility masks require $O(BN)$
+additional temporary storage.
+
+\subsection{Measured batch results}
+
+Two Release runs on the contributor's Ubuntu AArch64 OrbStack environment
+using GCC 15.2.0 produced the following median timings in milliseconds:
+
+\begin{center}
+\begin{tabular}{rccc}
+\toprule
+Dataset & Individual median & Batch median/query & Speed-up\\
+\midrule
+10K & 1.591 / 1.496 & 0.535 / 0.526 & 2.976x / 2.841x\\
+100K & 15.927 / 14.875 & 5.315 / 5.302 & 2.997x / 2.805x\\
+1M & 160.794 / 154.423 & 52.974 / 53.032 & 3.035x / 2.912x\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Batch median per query is the median batch-call latency divided by eight.
+It is a normalised throughput measurement, not an individually measured
+latency for every query in a batch.
+
+\subsection{Compiler and hardware-counter findings}
+
+The standard GCC Release build already auto-vectorised the original
+dot-product loop. The separate \texttt{-march=native} comparison did not
+demonstrate a performance improvement.
+
+A scalar-versus-vectorised Release comparison was performed.
+The standard build used \texttt{-O3 -DNDEBUG}; the scalar build additionally
+used \texttt{-fno-tree-vectorize -fno-tree-slp-vectorize}.
+
+\begin{center}
+\begin{tabular}{rccc}
+\toprule
+Dataset & Vectorised median & Scalar median & Speed-up\\
+\midrule
+10K & 1.547 ms & 2.722 ms & 1.76x\\
+100K & 15.824 ms & 27.104 ms & 1.71x\\
+1M & 160.935 ms & 271.008 ms & 1.68x\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+GCC reported the individual-search dot-product loop as vectorised using
+8-byte vectors. The scalar report contained no vectorised loops.
+
+The scalar flags disabled vectorisation across the Release target,
+not only the dot-product loop. The comparison therefore measures the
+overall effect of disabling compiler vectorisation.
+
+Individual-search median latency was approximately 41--43\% lower with
+vectorisation enabled. Batch median-per-query timings were nearly
+unchanged. The measured SIMD benefit is primarily in the individual
+\texttt{search()} path, not a demonstrated improvement to the batch loop.
+
+Hardware cache and cycle events were unsupported in the contributor's
+virtualised environment. Available software counters do not measure
+cache misses and cannot replace the unavailable hardware events.
+
+\subsection{Verification}
+
+The contributor reported 12/12 VEC contract tests passing, successful
+Debug and Release builds, and a full Debug CTest result of 14 passed,
+34 skipped and 0 failed out of 48 registered tests. The skipped tests
+did not execute.
+
 \section{Glossary}
 \begin{description}[style=nextline]
   \item[Embedding] A learned numerical representation of a chunk or query.

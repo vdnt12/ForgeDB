@@ -80,6 +80,38 @@ public:
         return all;
     }
 
+
+    std::vector<std::vector<ScoredRow>> search_batch(
+        std::span<const float> queries,
+        std::size_t query_count,
+        std::size_t k,
+        const RowFilter& keep
+    ) const override {
+        if (query_count == 0) {
+            if (!queries.empty()) {
+                throw std::invalid_argument("wrong batch dimensions");
+            }
+            return {};
+        }
+
+        if (queries.size() % query_count != 0 ||
+            queries.size() / query_count != dim_) {
+            throw std::invalid_argument("wrong batch dimensions");
+        }
+
+        std::vector<std::vector<ScoredRow>> results;
+        results.reserve(query_count);
+
+        for (std::size_t q = 0; q < query_count; ++q) {
+            results.push_back(
+                search(queries.subspan(q * dim_, dim_), k, keep)
+            );
+        }
+
+        return results;
+    }
+
+
 private:
     static double norm(std::span<const float> v) {
         double s = 0;

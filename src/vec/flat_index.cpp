@@ -1,8 +1,11 @@
 #include "forge/vector_index.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <queue>
 #include <span>
@@ -10,132 +13,117 @@
 #include <vector>
 
 namespace forge {
-
 namespace {
 
-// Calculate the magnitude and return a normalised copy.
-// Accumulate the sum of squares using double precision.
-std::vector<float> normalise_vector(
-    std::span<const float> values
-) {
+constexpr std::size_t kBatchWidth = 8;
+
+std::vector<float> normalise_vector(std::span<const float> values) {
     double sum_squares = 0.0;
 
     for (float value : values) {
-
-        // Reject NaN and infinity.
         if (!std::isfinite(value)) {
-            throw std::invalid_argument(
-                "Vector values must be finite"
-            );
+            throw std::invalid_argument("Vector values must be finite");
         }
 
-        double x = static_cast<double>(value);
+        const double x = static_cast<double>(value);
         sum_squares += x * x;
     }
 
-    // A zero vector has no defined direction.
     if (sum_squares == 0.0) {
-        throw std::invalid_argument(
-            "Zero vector is not allowed"
-        );
+        throw std::invalid_argument("Zero vector is not allowed");
     }
 
-    double magnitude = std::sqrt(sum_squares);
+    const double magnitude = std::sqrt(sum_squares);
 
     std::vector<float> result;
     result.reserve(values.size());
 
-    // Store normalised values as floats.
     for (float value : values) {
-        double normalised =
-            static_cast<double>(value) / magnitude;
-
-        result.push_back(
-            static_cast<float>(normalised)
-        );
+        result.push_back(static_cast<float>(
+            static_cast<double>(value) / magnitude
+        ));
     }
 
     return result;
 }
 
-
-// The final result ordering is defined by better():
-// higher score first, smaller row first on ties.
-//
-// priority_queue puts the last element under this
-// ordering at its top. Therefore, the worst selected
-// candidate remains accessible through top().
+// priority_queue keeps the worst selected result at its top.
+// This lets us maintain a bounded top-K collection.
 struct BetterComparator {
-    bool operator()(
-        const ScoredRow& a,
-        const ScoredRow& b
-    ) const {
+    bool operator()(const ScoredRow& a, const ScoredRow& b) const {
         return better(a, b);
     }
 };
 
-} // anonymous namespace
+using CandidateHeap = std::priority_queue<
+    ScoredRow,
+    std::vector<ScoredRow>,
+    BetterComparator
+>;
 
+void retain_candidate(
+    CandidateHeap& candidates,
+    const ScoredRow& candidate,
+    std::size_t k
+) {
+    if (candidates.size() < k) {
+        candidates.push(candidate);
+    } else if (better(candidate, candidates.top())) {
+        candidates.pop();
+        candidates.push(candidate);
+    }
+}
 
-// Concrete implementation of the VectorIndex interface.
+std::vector<ScoredRow> finish_candidates(CandidateHeap& candidates) {
+    std::vector<ScoredRow> results;
+    results.reserve(candidates.size());
+
+    while (!candidates.empty()) {
+        results.push_back(candidates.top());
+        candidates.pop();
+    }
+
+    std::sort(results.begin(), results.end(), better);
+    return results;
+}
+
+} // namespace
+
 class FlatIndex final : public VectorIndex {
-
 public:
-
-    // Constructor.
-    explicit FlatIndex(
-        std::size_t dim,
-        Executor* pool
-    )
+    explicit FlatIndex(std::size_t dim, Executor* pool)
         : dim_(dim), pool_(pool) {
-
         if (dim_ == 0) {
-            throw std::invalid_argument(
-                "Dimension must be at least 1"
-            );
+            throw std::invalid_argument("Dimension must be at least 1");
         }
     }
 
-
-    // Return the embedding dimension.
     std::size_t dim() const override {
         return dim_;
     }
 
-
-    // Every stored row contains exactly dim_ floats.
-    // Therefore, row count can be derived from storage.
     std::size_t size() const override {
         return data_.size() / dim_;
     }
 
-
-    // Validate, normalise and insert a new embedding.
-    void add(
-        Row row,
-        std::span<const float> vector
-    ) override {
-
-        // Rows must be added sequentially.
-        if (static_cast<std::size_t>(row) != size()) {
-            throw std::invalid_argument(
-                "Rows must be added in order"
-            );
+    void add(Row row, std::span<const float> vector) override {
+        if (static_cast<std::uintmax_t>(size()) >
+            static_cast<std::uintmax_t>(std::numeric_limits<Row>::max())) {
+            throw std::length_error("Row identifier range exhausted");
         }
 
-        // Check embedding dimensionality.
+        if (static_cast<std::uintmax_t>(row) !=
+            static_cast<std::uintmax_t>(size())) {
+            throw std::invalid_argument("Rows must be added in order");
+        }
+
         if (vector.size() != dim_) {
-            throw std::invalid_argument(
-                "Vector dimension mismatch"
-            );
+            throw std::invalid_argument("Vector dimension mismatch");
         }
 
-        // Prepare the normalised vector separately.
-        // Main storage remains unchanged if validation fails.
-        std::vector<float> normalised =
-            normalise_vector(vector);
+        // Validate and normalise before modifying the index.
+        const std::vector<float> normalised = normalise_vector(vector);
 
-        // Append the complete normalised embedding.
         data_.insert(
             data_.end(),
             normalised.begin(),
@@ -143,119 +131,229 @@ public:
         );
     }
 
-
-    // Return the K most similar eligible rows.
     std::vector<ScoredRow> search(
         std::span<const float> query,
         std::size_t k,
         const RowFilter& keep
     ) const override {
-
-        // Validate query dimensions.
         if (query.size() != dim_) {
-            throw std::invalid_argument(
-                "Query dimension mismatch"
-            );
+            throw std::invalid_argument("Query dimension mismatch");
         }
 
-        // Normalise the query once.
-        std::vector<float> normalised_query =
+        const std::vector<float> normalised_query =
             normalise_vector(query);
 
-        // A valid query with K = 0 needs no results.
         if (k == 0) {
             return {};
         }
 
-        // The heap retains at most K candidates.
-        using CandidateHeap = std::priority_queue<
-            ScoredRow,
-            std::vector<ScoredRow>,
-            BetterComparator
-        >;
-
         CandidateHeap candidates;
 
-        // Examine every stored row.
         for (std::size_t r = 0; r < size(); ++r) {
+            const Row row = static_cast<Row>(r);
 
-            Row row = static_cast<Row>(r);
-
-            // Skip rows rejected by the filter.
             if (keep && !keep(row)) {
                 continue;
             }
 
-            // Calculate the starting position of this row.
             const std::size_t offset = r * dim_;
-
-            // Dot product of normalised vectors
-            // equals cosine similarity.
             double score = 0.0;
 
-            for (std::size_t i = 0; i < dim_; ++i) {
+            for (std::size_t d = 0; d < dim_; ++d) {
                 score +=
-                    static_cast<double>(normalised_query[i]) *
-                    static_cast<double>(data_[offset + i]);
+                    static_cast<double>(normalised_query[d]) *
+                    static_cast<double>(data_[offset + d]);
             }
 
-            // Protect against small floating-point
-            // overshoots outside the cosine range.
             score = std::clamp(score, -1.0, 1.0);
 
-            ScoredRow candidate{
-                row,
-                static_cast<float>(score)
-            };
-
-            // Fill the heap until K candidates are selected.
-            if (candidates.size() < k) {
-                candidates.push(candidate);
-            }
-
-            // Replace the worst candidate only when
-            // the incoming candidate is better.
-            else if (better(candidate, candidates.top())) {
-                candidates.pop();
-                candidates.push(candidate);
-            }
+            retain_candidate(
+                candidates,
+                ScoredRow{row, static_cast<float>(score)},
+                k
+            );
         }
 
-        // Extract the selected candidates.
-        std::vector<ScoredRow> results;
-        results.reserve(candidates.size());
+        return finish_candidates(candidates);
+    }
 
-        while (!candidates.empty()) {
-            results.push_back(candidates.top());
-            candidates.pop();
+    std::vector<std::vector<ScoredRow>> search_batch(
+        std::span<const float> queries,
+        std::size_t query_count,
+        std::size_t k,
+        const RowFilter& keep
+    ) const override {
+        // Validate the flattened query-major input without multiplying
+        // query_count * dim_, which could overflow.
+        if (query_count == 0) {
+            if (!queries.empty()) {
+                throw std::invalid_argument("Batch query dimension mismatch");
+            }
+            return {};
         }
 
-        // Return results in the required ForgeDB ordering.
-        std::sort(
-            results.begin(),
-            results.end(),
-            better
+        if (queries.size() % query_count != 0 ||
+            queries.size() / query_count != dim_) {
+            throw std::invalid_argument("Batch query dimension mismatch");
+        }
+
+        std::vector<std::vector<ScoredRow>> results(query_count);
+
+        // Validate and normalise every query before searching.
+        std::vector<float> normalised_queries(queries.size());
+
+        for (std::size_t q = 0; q < query_count; ++q) {
+            const std::size_t offset = q * dim_;
+
+            const std::vector<float> normalised =
+                normalise_vector(queries.subspan(offset, dim_));
+
+            std::copy(
+                normalised.begin(),
+                normalised.end(),
+                normalised_queries.begin() +
+                    static_cast<std::ptrdiff_t>(offset)
+            );
+        }
+
+        if (k == 0) {
+            return results;
+        }
+
+        if (dim_ > std::numeric_limits<std::size_t>::max() / kBatchWidth) {
+            throw std::length_error("Batch dimension is too large");
+        }
+
+        const std::size_t row_count = size();
+
+        // Query layout is transposed into:
+        // dimension 0: q0 q1 q2 ... q7
+        // dimension 1: q0 q1 q2 ... q7
+        // ...
+        //
+        // This keeps the eight query values for one dimension together.
+        std::vector<float> transposed_queries(
+            dim_ * kBatchWidth,
+            0.0f
         );
+
+        // Process at most eight queries per index scan.
+        for (std::size_t batch_start = 0;
+             batch_start < query_count;) {
+
+            const std::size_t active_count = std::min(
+                kBatchWidth,
+                query_count - batch_start
+            );
+
+            // Transpose this batch. Inactive lanes remain zero.
+            for (std::size_t d = 0; d < dim_; ++d) {
+                for (std::size_t lane = 0; lane < active_count; ++lane) {
+                    transposed_queries[d * kBatchWidth + lane] =
+                        normalised_queries[
+                            (batch_start + lane) * dim_ + d
+                        ];
+                }
+            }
+
+            // Keep independent top-K heaps for all active queries.
+            std::array<CandidateHeap, kBatchWidth> candidates;
+
+            // Preserve the normal search filter call order:
+            // all rows for query 0, then all rows for query 1, etc.
+            // This also preserves behaviour for stateful RowFilter callbacks.
+            std::array<std::vector<std::uint8_t>, kBatchWidth> accepted_rows;
+
+            if (keep) {
+                for (std::size_t lane = 0; lane < active_count; ++lane) {
+                    auto& accepted = accepted_rows[lane];
+                    accepted.resize(row_count);
+
+                    for (std::size_t r = 0; r < row_count; ++r) {
+                        accepted[r] = static_cast<std::uint8_t>(
+                            keep(static_cast<Row>(r)) ? 1 : 0
+                        );
+                    }
+                }
+            }
+
+            // Main cache-friendly scan: each stored vector is visited once
+            // for the entire batch, not once per query.
+            for (std::size_t r = 0; r < row_count; ++r) {
+                std::array<bool, kBatchWidth> eligible{};
+                bool any_eligible = false;
+
+                for (std::size_t lane = 0; lane < active_count; ++lane) {
+                    eligible[lane] =
+                        !keep || accepted_rows[lane][r] != 0;
+                    any_eligible = any_eligible || eligible[lane];
+                }
+
+                if (!any_eligible) {
+                    continue;
+                }
+
+                const std::size_t row_offset = r * dim_;
+                std::array<double, kBatchWidth> scores{};
+
+                for (std::size_t d = 0; d < dim_; ++d) {
+                    // Load this stored value once, then reuse it for
+                    // every eligible query in the current batch.
+                    const double stored =
+                        static_cast<double>(data_[row_offset + d]);
+
+                    const std::size_t query_offset = d * kBatchWidth;
+
+                    for (std::size_t lane = 0; lane < active_count; ++lane) {
+                        if (eligible[lane]) {
+                            scores[lane] += stored * static_cast<double>(
+                                transposed_queries[query_offset + lane]
+                            );
+                        }
+                    }
+                }
+
+                const Row row = static_cast<Row>(r);
+
+                for (std::size_t lane = 0; lane < active_count; ++lane) {
+                    if (!eligible[lane]) {
+                        continue;
+                    }
+
+                    const double score = std::clamp(
+                        scores[lane],
+                        -1.0,
+                        1.0
+                    );
+
+                    retain_candidate(
+                        candidates[lane],
+                        ScoredRow{row, static_cast<float>(score)},
+                        k
+                    );
+                }
+            }
+
+            // Finish each query independently, preserving result ordering.
+            for (std::size_t lane = 0; lane < active_count; ++lane) {
+                results[batch_start + lane] =
+                    finish_candidates(candidates[lane]);
+            }
+
+            // Advance by the number actually processed. This also
+            // avoids overflowing the counter on the final partial batch.
+            batch_start += active_count;
+        }
 
         return results;
     }
 
-
 private:
-
-    // Number of dimensions per embedding.
     std::size_t dim_;
-
-    // All normalised embeddings stored contiguously.
     std::vector<float> data_;
-
-    // Non-owning executor pointer.
-    // Used in a future parallel-search integration (VEC-5).
     [[maybe_unused]] Executor* pool_;
 };
 
-
-// Factory function.
 std::unique_ptr<VectorIndex> make_flat_index(
     std::size_t dim,
     Executor* pool

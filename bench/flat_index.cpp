@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -14,13 +15,16 @@ namespace {
 
 constexpr std::size_t DIMENSION = 384;
 constexpr std::size_t QUERY_COUNT = 200;
+constexpr std::size_t BATCH_WIDTH = 8;
+constexpr std::size_t BATCH_COUNT = 200;
 constexpr std::size_t WARMUP_COUNT = 5;
 constexpr std::size_t K = 10;
 
 constexpr std::uint32_t DATA_SEED = 12345;
 constexpr std::uint32_t QUERY_SEED = 67890;
 
-// Generate random vectors stored contiguously.
+using Clock = std::chrono::steady_clock;
+
 std::vector<float> make_random_vectors(
     std::size_t count,
     std::mt19937& rng
@@ -36,140 +40,243 @@ std::vector<float> make_random_vectors(
     return data;
 }
 
-// Benchmark one dataset size.
+bool same_results(
+    const std::vector<forge::ScoredRow>& a,
+    const std::vector<forge::ScoredRow>& b
+) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].row != b[i].row ||
+            std::abs(a[i].score - b[i].score) > 1e-6f) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool benchmark(std::size_t n) {
-
-    // 1. Generate the dataset outside the insertion timer.
+    // Generate the dataset outside the insertion timer.
     std::mt19937 data_rng(DATA_SEED);
-    auto data = make_random_vectors(n, data_rng);
+    const auto data = make_random_vectors(n, data_rng);
 
-    // 2. Create a single-threaded flat index.
     auto index = forge::make_flat_index(DIMENSION);
 
-    // 3. Measure total insertion time.
-    auto insert_start = std::chrono::steady_clock::now();
+    const auto insert_start = Clock::now();
 
-    for (std::size_t row = 0; row < n; row++) {
-
-        std::span<const float> vec(
+    for (std::size_t row = 0; row < n; ++row) {
+        const std::span<const float> vector(
             data.data() + row * DIMENSION,
             DIMENSION
         );
 
-        index->add(static_cast<forge::Row>(row), vec);
+        index->add(static_cast<forge::Row>(row), vector);
     }
 
-    auto insert_end = std::chrono::steady_clock::now();
+    const auto insert_end = Clock::now();
 
-    double insertion_ms =
+    const double insertion_ms =
         std::chrono::duration<double, std::milli>(
             insert_end - insert_start
         ).count();
 
-    // Verify that every vector was inserted.
     if (index->size() != n) {
         std::cerr << "Insertion count mismatch!\n";
         return false;
     }
 
-    // 4. Generate warm-up and measured queries.
-    // Resetting the seed ensures identical queries for every dataset.
+    // Preserve the VEC-2 query sequence for the first 200 queries.
     std::mt19937 query_rng(QUERY_SEED);
 
-    auto warmup_queries =
+    const auto warmup_queries =
         make_random_vectors(WARMUP_COUNT, query_rng);
 
-    auto queries =
-        make_random_vectors(QUERY_COUNT, query_rng);
+    // 200 batches * 8 queries = 1,600 measured batch queries.
+    const auto queries =
+        make_random_vectors(BATCH_COUNT * BATCH_WIDTH, query_rng);
 
-    // Store the individual search latencies.
-    std::vector<double> latencies_us;
-    latencies_us.reserve(QUERY_COUNT);
+    // ------------------------------------------------------------
+    // Individual-search baseline
+    // ------------------------------------------------------------
 
-    // Consume all search results.
-    double checksum = 0.0;
+    double single_checksum = 0.0;
+    std::vector<double> single_latencies_us;
+    std::vector<std::vector<forge::ScoredRow>> single_results;
 
-    // 5. Perform untimed warm-up searches.
-    for (std::size_t i = 0; i < WARMUP_COUNT; i++) {
+    single_latencies_us.reserve(QUERY_COUNT);
+    single_results.reserve(QUERY_COUNT);
 
-        std::span<const float> query(
+    for (std::size_t i = 0; i < WARMUP_COUNT; ++i) {
+        const std::span<const float> query(
             warmup_queries.data() + i * DIMENSION,
             DIMENSION
         );
 
-        auto results = index->search(query, K);
+        const auto results = index->search(query, K);
 
         if (results.size() != K) {
-            std::cerr << "Unexpected warm-up result count!\n";
+            std::cerr << "Unexpected single-search warm-up result count!\n";
             return false;
-        }
-
-        // Consume warm-up results outside any timed section.
-        for (const auto& result : results) {
-            checksum += result.score;
         }
     }
 
-    // 6. Perform 200 individually timed searches.
-    for (std::size_t i = 0; i < QUERY_COUNT; i++) {
-
-        std::span<const float> query(
+    for (std::size_t i = 0; i < QUERY_COUNT; ++i) {
+        const std::span<const float> query(
             queries.data() + i * DIMENSION,
             DIMENSION
         );
 
-        auto search_start = std::chrono::steady_clock::now();
-
+        const auto start = Clock::now();
         auto results = index->search(query, K);
+        const auto end = Clock::now();
 
-        auto search_end = std::chrono::steady_clock::now();
+        const double latency_us =
+            std::chrono::duration<double, std::micro>(end - start).count();
 
-        // Record search latency in microseconds.
-        double latency_us =
-            std::chrono::duration<double, std::micro>(
-                search_end - search_start
-            ).count();
-
-        latencies_us.push_back(latency_us);
+        single_latencies_us.push_back(latency_us);
 
         if (results.size() != K) {
-            std::cerr << "Unexpected search result count!\n";
+            std::cerr << "Unexpected single-search result count!\n";
             return false;
         }
 
-        // Consume results outside the timed search interval.
         for (const auto& result : results) {
-            checksum += result.score;
+            single_checksum += result.score;
+        }
+
+        single_results.push_back(std::move(results));
+    }
+
+    // ------------------------------------------------------------
+    // Eight-query batch benchmark
+    // ------------------------------------------------------------
+
+    double batch_checksum = 0.0;
+    std::vector<double> batch_latencies_us;
+    batch_latencies_us.reserve(BATCH_COUNT);
+
+    // Warm up the batch implementation using the first eight queries.
+    const std::span<const float> first_batch(
+        queries.data(),
+        BATCH_WIDTH * DIMENSION
+    );
+
+    for (std::size_t i = 0; i < WARMUP_COUNT; ++i) {
+        const auto results = index->search_batch(
+            first_batch,
+            BATCH_WIDTH,
+            K
+        );
+
+        if (results.size() != BATCH_WIDTH) {
+            std::cerr << "Unexpected batch warm-up result count!\n";
+            return false;
         }
     }
 
-    // 7. Sort the 200 search measurements.
-    std::sort(latencies_us.begin(), latencies_us.end());
+    for (std::size_t batch = 0; batch < BATCH_COUNT; ++batch) {
+        const std::size_t offset =
+            batch * BATCH_WIDTH * DIMENSION;
 
-    // Median: average of the two middle observations.
-    double median_us =
-        (latencies_us[99] + latencies_us[100]) / 2.0;
+        const std::span<const float> batch_queries(
+            queries.data() + offset,
+            BATCH_WIDTH * DIMENSION
+        );
 
-    // p99: nearest-rank 99th percentile.
-    double p99_us = latencies_us[197];
+        const auto start = Clock::now();
 
-    // 8. Calculate effective memory bandwidth.
-    double bytes_scanned =
+        const auto results = index->search_batch(
+            batch_queries,
+            BATCH_WIDTH,
+            K
+        );
+
+        const auto end = Clock::now();
+
+        const double latency_us =
+            std::chrono::duration<double, std::micro>(end - start).count();
+
+        batch_latencies_us.push_back(latency_us);
+
+        if (results.size() != BATCH_WIDTH) {
+            std::cerr << "Unexpected batch result count!\n";
+            return false;
+        }
+
+        for (std::size_t lane = 0; lane < BATCH_WIDTH; ++lane) {
+            if (results[lane].size() != K) {
+                std::cerr << "Unexpected result count inside batch!\n";
+                return false;
+            }
+
+            // The first 200 batch queries are the same queries used by
+            // the individual baseline. Verify exact result agreement.
+            if (batch < QUERY_COUNT / BATCH_WIDTH) {
+                const std::size_t single_index =
+                    batch * BATCH_WIDTH + lane;
+
+                if (!same_results(results[lane], single_results[single_index])) {
+                    std::cerr << "Batch results differ from individual search!\n";
+                    return false;
+                }
+            }
+
+            for (const auto& result : results[lane]) {
+                batch_checksum += result.score;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // Statistics
+    // ------------------------------------------------------------
+
+    std::sort(single_latencies_us.begin(), single_latencies_us.end());
+    std::sort(batch_latencies_us.begin(), batch_latencies_us.end());
+
+    const double single_median_us =
+        (single_latencies_us[99] + single_latencies_us[100]) / 2.0;
+
+    const double single_p99_us = single_latencies_us[197];
+
+    const double batch_median_us =
+        (batch_latencies_us[99] + batch_latencies_us[100]) / 2.0;
+
+    const double batch_p99_us = batch_latencies_us[197];
+
+    // Batch latency is divided by eight to estimate time per query.
+    const double batch_median_per_query_us =
+        batch_median_us / BATCH_WIDTH;
+
+    const double batch_p99_per_query_us =
+        batch_p99_us / BATCH_WIDTH;
+
+    const double speedup =
+        single_median_us / batch_median_per_query_us;
+
+    // Each batch scans the stored index once.
+    const double bytes_scanned =
         static_cast<double>(n) * DIMENSION * sizeof(float);
 
-    double median_seconds = median_us / 1'000'000.0;
+    const double batch_bandwidth_gbps =
+        bytes_scanned / (batch_median_us / 1'000'000.0) /
+        1'000'000'000.0;
 
-    double bandwidth_gbps =
-        bytes_scanned / median_seconds / 1'000'000'000.0;
-
-    // 9. Print benchmark results.
-    std::cout << std::setw(10) << n
-              << std::setw(16) << insertion_ms
-              << std::setw(16) << median_us / 1000.0
-              << std::setw(16) << p99_us / 1000.0
-              << std::setw(18) << bandwidth_gbps
-              << std::setw(16) << checksum
-              << '\n';
+    std::cout
+        << std::setw(10) << n
+        << std::setw(13) << insertion_ms
+        << std::setw(13) << single_median_us / 1000.0
+        << std::setw(13) << single_p99_us / 1000.0
+        << std::setw(15) << batch_median_per_query_us / 1000.0
+        << std::setw(15) << batch_p99_per_query_us / 1000.0
+        << std::setw(12) << speedup
+        << std::setw(15) << batch_bandwidth_gbps
+        << std::setw(14) << single_checksum
+        << std::setw(14) << batch_checksum
+        << '\n';
 
     return true;
 }
@@ -177,8 +284,6 @@ bool benchmark(std::size_t n) {
 } // namespace
 
 int main() {
-
-    // Required dataset sizes.
     const std::vector<std::size_t> dataset_sizes = {
         10000,
         100000,
@@ -187,24 +292,31 @@ int main() {
 
     std::cout << std::fixed << std::setprecision(3);
 
-    std::cout << "\nFLAT INDEX BENCHMARK\n";
+    std::cout << "\nFLAT INDEX: INDIVIDUAL VS BATCH SEARCH\n";
     std::cout << "Dimensions: " << DIMENSION << '\n';
-    std::cout << "Warm-up searches: " << WARMUP_COUNT << '\n';
-    std::cout << "Measured searches: " << QUERY_COUNT << '\n';
+    std::cout << "Individual searches: " << QUERY_COUNT << '\n';
+    std::cout << "Batch width: " << BATCH_WIDTH << '\n';
+    std::cout << "Measured batch calls: " << BATCH_COUNT << '\n';
+    std::cout << "Total batch queries: "
+              << BATCH_COUNT * BATCH_WIDTH << '\n';
+    std::cout << "Warm-up individual searches: " << WARMUP_COUNT << '\n';
+    std::cout << "Warm-up batch calls: " << WARMUP_COUNT << '\n';
     std::cout << "Top-K: " << K << "\n\n";
 
-    // Print result table.
-    std::cout << std::setw(10) << "Vectors"
-              << std::setw(16) << "Insert(ms)"
-              << std::setw(16) << "Median(ms)"
-              << std::setw(16) << "P99(ms)"
-              << std::setw(18) << "BW(GB/s)"
-              << std::setw(16) << "Checksum"
-              << '\n';
+    std::cout
+        << std::setw(10) << "Vectors"
+        << std::setw(13) << "Insert(ms)"
+        << std::setw(13) << "S-Med(ms)"
+        << std::setw(13) << "S-P99(ms)"
+        << std::setw(15) << "B-Med/q(ms)"
+        << std::setw(15) << "B-P99/q(ms)"
+        << std::setw(12) << "Speedup"
+        << std::setw(15) << "BatchBW"
+        << std::setw(14) << "SingleCS"
+        << std::setw(14) << "BatchCS"
+        << '\n';
 
-    // Run the benchmark for all three dataset sizes.
-    for (std::size_t n : dataset_sizes) {
-
+    for (const std::size_t n : dataset_sizes) {
         if (!benchmark(n)) {
             return 1;
         }

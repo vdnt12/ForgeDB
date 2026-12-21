@@ -123,3 +123,125 @@ TEST(FlatIndex, MatchesABruteForceReferenceOnRandomData) {
         }
     }
 }
+
+TEST(FlatIndex, BatchMatchesRepeatedSearchesAndHandlesPartialBatch) {
+    auto idx = index_of({
+        {1, 0},
+        {0, 1},
+        {-1, 0},
+        {1, 1}
+    });
+
+    // Ten queries deliberately exercise an 8 + 2 batch split.
+    const std::vector<float> queries = {
+         1, 0,
+         0, 1,
+        -1, 0,
+         1, 1,
+         1, 2,
+         2, 1,
+        -1, 1,
+         1,-1,
+         3, 1,
+         1, 3
+    };
+
+    const RowFilter keep_even = [](Row r) {
+        return r % 2 == 0;
+    };
+
+    const auto batched = idx->search_batch(queries, 10, 3, keep_even);
+
+    ASSERT_EQ(batched.size(), 10u);
+
+    const std::span<const float> all_queries(queries);
+
+    for (std::size_t q = 0; q < 10; ++q) {
+        const auto query = all_queries.subspan(q * 2, 2);
+        const auto expected = idx->search(query, 3, keep_even);
+
+        ASSERT_EQ(batched[q].size(), expected.size());
+
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(batched[q][i].row, expected[i].row);
+            EXPECT_FLOAT_EQ(batched[q][i].score, expected[i].score);
+        }
+    }
+}
+
+TEST(FlatIndex, BatchValidatesInputAndQueries) {
+    auto idx = index_of({
+        {1, 0},
+        {0, 1}
+    });
+
+    EXPECT_THROW(
+        idx->search_batch(std::vector<float>{1, 0, 0}, 2, 1),
+        std::invalid_argument
+    );
+
+    // The second query is a zero vector.
+    EXPECT_THROW(
+        idx->search_batch(std::vector<float>{1, 0, 0, 0}, 2, 1),
+        std::invalid_argument
+    );
+
+    // Query validation still happens when k == 0.
+    EXPECT_THROW(
+        idx->search_batch(std::vector<float>{1, 0, 0, 0}, 2, 0),
+        std::invalid_argument
+    );
+
+    const auto no_queries = idx->search_batch(
+        std::span<const float>{},
+        0,
+        5
+    );
+    EXPECT_TRUE(no_queries.empty());
+
+    const auto zero_k = idx->search_batch(
+        std::vector<float>{1, 0, 0, 1},
+        2,
+        0
+    );
+
+    ASSERT_EQ(zero_k.size(), 2u);
+    EXPECT_TRUE(zero_k[0].empty());
+    EXPECT_TRUE(zero_k[1].empty());
+}
+
+TEST(FlatIndex, BatchFilterCallsFollowQueryOrder) {
+    auto idx = index_of({
+        {1, 0},
+        {0, 1},
+        {-1, 0}
+    });
+
+    const std::vector<float> queries = {
+        1, 0,
+        0, 1
+    };
+
+    std::vector<Row> visited_rows;
+
+    const RowFilter tracking_filter = [&visited_rows](Row row) {
+        visited_rows.push_back(row);
+        return true;
+    };
+
+    const auto results = idx->search_batch(
+        queries,
+        2,
+        2,
+        tracking_filter
+    );
+
+    ASSERT_EQ(results.size(), 2u);
+
+    const std::vector<Row> expected_visits = {
+        0, 1, 2,
+        0, 1, 2
+    };
+
+    EXPECT_EQ(visited_rows, expected_visits);
+}

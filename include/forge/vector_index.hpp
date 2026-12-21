@@ -34,6 +34,17 @@ public:
     /// std::invalid_argument if the query's length isn't dim() or it's all zeros.
     virtual std::vector<ScoredRow> search(std::span<const float> query, std::size_t k,
                                           const RowFilter& keep = {}) const = 0;
+    /// Searches query_count consecutive, query-major vectors.
+    /// Returns one independent top-K result list per query, in input order.
+    /// The flattened input must contain exactly query_count * dim() floats.
+    /// Invalid dimensions or invalid queries throw std::invalid_argument.
+    virtual std::vector<std::vector<ScoredRow>> search_batch(
+        std::span<const float> queries,
+        std::size_t query_count,
+        std::size_t k,
+        const RowFilter& keep = {}
+    ) const = 0;
+
 };
 
 /// The flat (brute-force) index: compares the query with every vector.
